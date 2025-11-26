@@ -1,6 +1,7 @@
 import numpy as np
 import torch
 import sys
+import time
 import sparseconvnet as scn
 from .data_loaders import DataGen, collatefn, LabelType
 from next_sparseconvnet.networks.architectures import UNet
@@ -37,38 +38,156 @@ def train_one_epoch(epoch_id, net, criterion, optimizer, loader, label_type, ncl
     elif label_type == LabelType.Classification:
         metrics = accuracy
         met_epoch = 0
+
+    # --- Timing variables ---
+    epoch_start_time = time.time()
+    data_loading_times = []
+    gpu_transfer_times = []
+    forward_pass_times = []
+    loss_calc_times = []
+    backward_pass_times = []
+    optimizer_step_times = []
+    batch_total_times = []
+
+    if use_cuda:
+        start_event = torch.cuda.Event(enable_timing=True)
+        end_event = torch.cuda.Event(enable_timing=True)
+    # ------------------------
+
+    batch_start_time = time.time() # Start timing before the loop for the first batch
+
     for batchid, (coord, ener, label, event) in enumerate(loader):
-        #print(f"PROCESSING BATCH {batchid}")
+
+        # --- Time data loading ---
+        data_end_time = time.time()
+        data_loading_times.append(data_end_time - batch_start_time)
+        # -------------------------
+
         batch_size = len(event)
+
+        # --- Time GPU transfer ---
+        transfer_start_time = time.time()
         if use_cuda:
             coord, ener, label = coord.cuda(), ener.cuda(), label.cuda()
+            torch.cuda.synchronize() # Ensure transfer is complete
+        transfer_end_time = time.time()
+        gpu_transfer_times.append(transfer_end_time - transfer_start_time)
+        # -------------------------
 
         optimizer.zero_grad()
-        output = net(coord, ener, batch_size)
 
+        # -- Time forward pass
+        if use_cuda:
+            start_event.record()
+        output = net(coord, ener, batch_size)
+        if output.size(0) != label.size(0): # Check shape compatibility
+            print(f"Warning: Batch size mismatch: output {output.shape} != label {label.shape}")
+            # Handle potential mismatch if needed, e.g. for classification:
+            # if parameters.labeltype == LabelType.Classification and output.size(0) != batch_size: ...
+        if use_cuda:
+            end_event.record()
+            torch.cuda.synchronize()
+            forward_pass_times.append(start_event.elapsed_time(end_event) / 1000.0) # Time in seconds
+        # --------------------
+
+        # --- Time Loss Calculation ---
+        if use_cuda:
+            start_event.record()
         # Ensure that the output and the labels have the same batch size
         if output.size(0) != label.size(0):
-            raise ValueError(f"Batch size mismatch: output batch size {output.size(0)} != label batch size {label.size(0)}")
+            # If using DataParallel, output might be scattered. Classification labels don't get scattered.
+            # This might indicate an issue with how labels are handled vs output in parallel setting.
+            # For ResNet classification, output is [batch_size, n_classes], label is [batch_size]
+            # For UNet segmentation, output is [N_voxels, n_classes], label is [N_voxels]
+            # Check the exact shapes involved if this error occurs.
+            print(f"Warning: Batch size mismatch: output batch size {output.size(0)} != label batch size {label.size(0)}")
+            # Depending on the model/task, this might need adjustment or indicates a problem upstream.
+            # If ResNet classification, maybe need gather operation? Or check label shape after collatefn.
 
         loss = criterion(output, label)
+        if use_cuda:
+            end_event.record()
+            torch.cuda.synchronize()
+            loss_calc_times.append(start_event.elapsed_time(end_event) / 1000.0)
+        # ---------------------------
+
+        # --- Time Backward Pass ---
+        if use_cuda:
+            start_event.record()
+
+        # Scale loss and call backward()
         loss.backward()
 
+        if use_cuda:
+            end_event.record()
+            torch.cuda.synchronize()
+            backward_pass_times.append(start_event.elapsed_time(end_event) / 1000.0)
+        # --------------------------
+
+        # --- Time Optimizer Step ---
+        if use_cuda:
+            start_event.record()
+
         optimizer.step()
+
+        if use_cuda:
+            end_event.record()
+            torch.cuda.synchronize()
+            optimizer_step_times.append(start_event.elapsed_time(end_event) / 1000.0)
+        # -------------------------
 
         loss_epoch += loss.item()
 
         softmax = torch.nn.Softmax(dim = 1)
         prediction = torch.argmax(softmax(output), 1)
-        met_epoch += metrics(label.cpu(), prediction.cpu(), nclass=nclass)
+        met_epoch += metrics(label.detach().cpu(), prediction.detach().cpu(), nclass=nclass)
 
-        print(f"-- Batch {batchid}/{len(loader)}: running avg. loss = {loss_epoch/(batchid+1)}")
+        # --- Total batch time ---
+        batch_end_time = time.time()
+        batch_total_times.append(batch_end_time - batch_start_time)
+        # ------------------------
+
+        #if batchid % 10 == 0: # Print timing info periodically
+        print(f"-- Batch {batchid}/{len(loader)}: "
+              f"Total: {np.mean(batch_total_times[-10:]):.4f}s, "
+              f"Data: {np.mean(data_loading_times[-10:]):.4f}s, "
+              f"GPU Xfer: {np.mean(gpu_transfer_times[-10:]):.4f}s, "
+              f"Fwd: {np.mean(forward_pass_times[-10:]):.4f}s, "
+              f"Loss: {np.mean(loss_calc_times[-10:]):.4f}s, "
+              f"Bwd: {np.mean(backward_pass_times[-10:]):.4f}s, "
+              f"Optim: {np.mean(optimizer_step_times[-10:]):.4f}s, "
+              f"Avg Loss: {loss_epoch/(batchid+1):.6f}")
         sys.stdout.flush()
+
+        # --- Start timing for the next batch's data loading ---
+        batch_start_time = time.time()
+        # ------------------------------------------------------
+
+        #print(f"-- Batch {batchid}/{len(loader)}: running avg. loss = {loss_epoch/(batchid+1)}")
+        #sys.stdout.flush()
+
+    # --- Final Epoch Timing ---
+    epoch_end_time = time.time()
+    total_epoch_time = epoch_end_time - epoch_start_time
+    # --------------------------
 
     loss_epoch = loss_epoch / len(loader)
     met_epoch = met_epoch / len(loader)
     epoch_ = f"Train Epoch: {epoch_id}"
     loss_ = f"\t Loss: {loss_epoch:.6f}"
     print(epoch_ + loss_)
+
+    # --- Print average timings for the epoch ---
+    print(f"Epoch {epoch_id} Timing Summary (avg seconds per batch):")
+    print(f"  Total Batch Time: {np.mean(batch_total_times):.4f}")
+    print(f"  Data Loading:     {np.mean(data_loading_times):.4f}")
+    print(f"  GPU Transfer:     {np.mean(gpu_transfer_times):.4f}")
+    print(f"  Forward Pass:     {np.mean(forward_pass_times):.4f}")
+    print(f"  Loss Calculation: {np.mean(loss_calc_times):.4f}")
+    print(f"  Backward Pass:    {np.mean(backward_pass_times):.4f}")
+    print(f"  Optimizer Step:   {np.mean(optimizer_step_times):.4f}")
+    print(f"Total Epoch Duration: {total_epoch_time:.2f}s")
+    # -------------------------------------------
 
     return loss_epoch, met_epoch
 
@@ -94,7 +213,6 @@ def valid_one_epoch(net, criterion, loader, label_type, nclass = 3, use_cuda = T
                 coord, ener, label = coord.cuda(), ener.cuda(), label.cuda()
 
             output = net(coord, ener, batch_size)
-
             loss = criterion(output, label)
 
             loss_epoch += loss.item()

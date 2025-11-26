@@ -1,6 +1,7 @@
 import tables as tb
 import numpy  as np
 import pandas as pd
+import time
 import torch
 import warnings
 import itertools
@@ -51,28 +52,65 @@ class DataGen(torch.utils.data.Dataset):
         self.augmentation = augmentation
         self.normalize_energy = normalize_energy
         self.maxbins = [int(self.bininfo['nbins_x'][0]), int(self.bininfo['nbins_y'][0]), int(self.bininfo['nbins_z'][0])]
+        
+        # --- Add timing accumulator ---
+        self.getitem_times = []
+        self.read_times = []
+        self.aug_times = []
+        self.norm_times = []
+        # -----------------------------
 
     def __getitem__(self, idx):
+        # --- Start timing ---
+        getitem_start_time = time.time()
+        # ------------------
+
         idx_ = self.events.iloc[idx].dataset_id
         if self.h5in is None:#this opens a table once getitem gets called
             self.h5in = tb.open_file(self.filename, 'r')
-        hits  = self.h5in.root.DATASET.Voxels.read_where('dataset_id==idx_')
 
+        # --- Time HDF5 read ---
+        read_start_time = time.time()
+        hits  = self.h5in.root.DATASET.Voxels.read_where('dataset_id==idx_')
+        read_end_time = time.time()
+        self.read_times.append(read_end_time - read_start_time)
+        # ----------------------
+
+        # --- Time augmentation ---
+        aug_start_time = time.time()
         if self.augmentation:
             transform_input(hits, self.maxbins)
+        aug_end_time = time.time()
+        self.aug_times.append(aug_end_time - aug_start_time)
+        # -------------------------
 
-        # Normalize energy if the flag is enabled
+        # --- Time normalization ---
+        norm_start_time = time.time()
         if self.normalize_energy:
-            #hits['energy'] = 1  # for uniform-energy test
             total_energy = hits['energy'].sum()
-            if total_energy > 0:  # Avoid division by zero
-                #print(f"Normalizing by {total_energy}")
+            if total_energy > 0:
                 hits['energy'] /= total_energy
+        norm_end_time = time.time()
+        self.norm_times.append(norm_end_time - norm_start_time)
+        # --------------------------
 
         if self.label_type == LabelType.Classification:
             label = np.unique(hits['binclass'])
         elif self.label_type == LabelType.Segmentation:
             label = hits['segclass']
+
+        # --- End timing ---
+        getitem_end_time = time.time()
+        self.getitem_times.append(getitem_end_time - getitem_start_time)
+        # ----------------
+
+        # Periodically print getitem timings (e.g., every 1000 calls)
+        if len(self.getitem_times) % 1000 == 0 and len(self.getitem_times) > 0:
+             print(f"Avg __getitem__ time (last 1000): {np.mean(self.getitem_times[-1000:]):.6f}s "
+                   f"[Read: {np.mean(self.read_times[-1000:]):.6f}s, "
+                   f"Aug: {np.mean(self.aug_times[-1000:]):.6f}s, "
+                   f"Norm: {np.mean(self.norm_times[-1000:]):.6f}s]")
+             
         return hits['xbin'], hits['ybin'], hits['zbin'], hits['energy'], label, idx_
 
     def __len__(self):
@@ -82,6 +120,10 @@ class DataGen(torch.utils.data.Dataset):
             self.h5in.close()
 
 def collatefn(batch):
+    # --- Start timing ---
+    collate_start_time = time.time()
+    # ------------------
+
     coords = []
     energs = []
     labels = []
@@ -99,6 +141,11 @@ def collatefn(batch):
     labels = torch.tensor(np.concatenate(labels, axis=0), dtype = torch.long)
 
     #print(f"COLLATEFN: coords shape: {coords.shape}, energs shape: {energs.shape}, labels shape: {labels.shape}, events shape: {events.shape}")
+    
+    # --- End timing ---
+    collate_end_time = time.time()
+    # print(f"Collate function time: {collate_end_time - collate_start_time:.6f}s") # Optional: print every time
+    # ----------------
 
     return  coords, energs, labels, events
 
